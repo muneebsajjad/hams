@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use hams_platform::{self as platform, HotkeyEvent, MicStatus, Sound};
+use hams_platform::{self as platform, HotkeyEvent, Key, MicStatus, Sound};
 use serde::Serialize;
 use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Wry};
@@ -17,6 +17,11 @@ use crate::core::{
 use crate::download;
 use crate::polish::Polisher;
 use crate::transcriber::Transcriber;
+
+/// A forgotten recording stops by itself after this long.
+const RECORDING_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// More than this takes the cleanup model too long to rewrite.
+const EDIT_MAX_WORDS: usize = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,7 +80,11 @@ struct Inner {
     mic: MicStatus,
     downloads: BTreeMap<String, f64>,
     target_app: Option<String>,
-    key_held: bool,
+    /// Whether each `Key` is down.
+    key_held: [bool; 2],
+    /// What the current recording is for.
+    purpose: Key,
+    recording_since: Option<Instant>,
 }
 
 pub struct App {
@@ -115,6 +124,10 @@ fn status_name(status: &ModelStatus) -> (&'static str, Option<String>) {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     phase: Phase,
+    /// The recording is an instruction for changing the selected text.
+    editing: bool,
+    /// Seconds after which a recording stops by itself.
+    recording_limit: u64,
     notice: Option<String>,
     /// "missing" | "loading" | "ready" | "failed"
     model_status: &'static str,
@@ -185,7 +198,9 @@ impl App {
                 mic: platform::mic_status(),
                 downloads: BTreeMap::new(),
                 target_app: None,
-                key_held: false,
+                key_held: [false; 2],
+                purpose: Key::Dictate,
+                recording_since: None,
             }),
             handle,
         })
@@ -198,18 +213,25 @@ impl App {
     // MARK: Lifecycle
 
     pub fn start(self: &Arc<Self>) {
-        platform::set_hotkey(&self.lock().settings.hotkey);
+        {
+            let inner = self.lock();
+            platform::set_hotkey(&inner.settings.hotkey);
+            platform::set_edit_hotkey(&inner.settings.edit_hotkey);
+        }
         let app = self.clone();
-        platform::start_hotkeys(move |event| {
+        platform::start_hotkeys(move |key, event| {
             let action = {
                 let mut inner = app.lock();
                 let press_to_toggle = inner.settings.press_to_toggle;
-                key_action(press_to_toggle, &mut inner.key_held, event)
+                key_action(press_to_toggle, &mut inner.key_held[key as usize], event)
             };
+            if key == Key::Edit {
+                trace(|| format!("key {event:?} in {:?}", platform::frontmost_app()));
+            }
             match action {
-                Some(KeyAction::Begin) => app.begin_recording(),
+                Some(KeyAction::Begin) => app.begin_recording(key),
                 Some(KeyAction::End) => app.end_recording(),
-                Some(KeyAction::Toggle) => app.toggle_recording(),
+                Some(KeyAction::Toggle) => app.toggle(key),
                 Some(KeyAction::Cancel) => app.cancel_recording(),
                 None => {}
             }
@@ -220,6 +242,7 @@ impl App {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
             app.refresh_permissions();
+            app.stop_if_forgotten();
         });
 
         // Opening the microphone once is what makes the OS ask for permission.
@@ -277,6 +300,8 @@ impl App {
                 })
                 .collect(),
             phase: inner.phase,
+            editing: inner.purpose == Key::Edit,
+            recording_limit: RECORDING_LIMIT.as_secs(),
             notice: inner.notice.clone(),
             model_status,
             model_error,
@@ -330,9 +355,11 @@ impl App {
 
     /// Shows a short message in the floating pill.
     pub fn flash(self: &Arc<Self>, message: impl Into<String>) {
+        let message = message.into();
+        trace(|| format!("notice {message:?}"));
         let token = {
             let mut inner = self.lock();
-            inner.notice = Some(message.into());
+            inner.notice = Some(message);
             inner.notice_token += 1;
             inner.notice_token
         };
@@ -408,7 +435,7 @@ impl App {
     pub fn load_polish(self: &Arc<Self>) {
         let (enabled, info) = {
             let inner = self.lock();
-            (inner.settings.polish, PolishModel::named(&inner.settings.polish_model))
+            (inner.settings.needs_polish_model(), PolishModel::named(&inner.settings.polish_model))
         };
         if !enabled || !info.is_downloaded() {
             self.polisher.stop();
@@ -427,7 +454,7 @@ impl App {
             };
             {
                 let mut inner = app.lock();
-                if !inner.settings.polish || inner.settings.polish_model != info.name {
+                if !inner.settings.needs_polish_model() || inner.settings.polish_model != info.name {
                     return; // switched off or changed meanwhile; that call owns the state now
                 }
                 inner.polish_status = result;
@@ -528,15 +555,19 @@ impl App {
     // MARK: Dictation
 
     pub fn toggle_recording(self: &Arc<Self>) {
+        self.toggle(Key::Dictate);
+    }
+
+    fn toggle(self: &Arc<Self>, purpose: Key) {
         let phase = self.lock().phase;
         match phase {
-            Phase::Idle => self.begin_recording(),
+            Phase::Idle => self.begin_recording(purpose),
             Phase::Recording => self.end_recording(),
             Phase::Transcribing => {}
         }
     }
 
-    pub fn begin_recording(self: &Arc<Self>) {
+    pub fn begin_recording(self: &Arc<Self>, purpose: Key) {
         let sounds = {
             let mut inner = self.lock();
             if inner.phase != Phase::Idle {
@@ -557,8 +588,20 @@ impl App {
                 self.flash("Microphone access needed");
                 return;
             }
+            if purpose == Key::Edit && inner.polish_status != ModelStatus::Ready {
+                let message = if inner.polish_status == ModelStatus::Loading {
+                    "Cleanup model still loading…"
+                } else {
+                    "Rewriting needs the cleanup model"
+                };
+                drop(inner);
+                self.flash(message);
+                return;
+            }
             // Claim the phase before the slow part so a second press cannot start twice.
             inner.phase = Phase::Recording;
+            inner.purpose = purpose;
+            inner.recording_since = Some(Instant::now());
             inner.notice = None;
             inner.settings.sounds
         };
@@ -593,34 +636,43 @@ impl App {
     }
 
     pub fn end_recording(self: &Arc<Self>) {
-        let (language, hint, dictionary, snippets, sounds, tidy, polish) = {
+        self.stop_recording(false);
+    }
+
+    fn stop_if_forgotten(self: &Arc<Self>) {
+        self.stop_recording(true);
+    }
+
+    /// Ends the recording and works on what was said. With `only_if_forgotten` it does so
+    /// only past the time limit, and then types nothing: nobody may be at the keyboard.
+    fn stop_recording(self: &Arc<Self>, only_if_forgotten: bool) {
+        let (language, sounds, purpose) = {
             let mut inner = self.lock();
             if inner.phase != Phase::Recording {
+                return;
+            }
+            if only_if_forgotten && inner.recording_since.is_none_or(|since| since.elapsed() < RECORDING_LIMIT) {
                 return;
             }
             inner.phase = Phase::Transcribing;
             let model = ModelInfo::named(&inner.settings.model);
             let language = if model.english_only() { "en".to_owned() } else { inner.settings.language.clone() };
-            (
-                language,
-                text::prompt(&inner.dictionary),
-                inner.dictionary.clone(),
-                inner.snippets.clone(),
-                inner.settings.sounds,
-                inner.settings.tidy,
-                inner.settings.polish && inner.polish_status == ModelStatus::Ready,
-            )
+            (language, inner.settings.sounds, inner.purpose)
         };
 
         let samples = self.recorder.stop();
+        if only_if_forgotten && purpose == Key::Edit {
+            self.lock().phase = Phase::Idle;
+            self.flash("Recording stopped after 10 minutes");
+            return;
+        }
         let duration = samples.len() as f64 / SAMPLE_RATE as f64;
         if duration < 0.3 {
             self.lock().phase = Phase::Idle;
             self.emit_status();
             return;
         }
-        let peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
-        if peak <= 0.008 {
+        if !audio::has_speech(&samples) {
             self.lock().phase = Phase::Idle;
             self.flash("Didn't hear anything");
             return;
@@ -632,28 +684,121 @@ impl App {
 
         let app = self.clone();
         std::thread::spawn(move || {
-            let result = app.transcriber.transcribe(&samples, &language, &hint).map(|raw| {
-                // Asked now, not when recording began: the text goes to whatever has focus at the
-                // end, and a dictation started from the hams window began with hams in front.
-                let focused = platform::frontmost_app();
-                let style = app.lock().settings.style_for(focused.as_deref());
-                text::apply_with(&dictionary, &snippets, tidy, style, &raw, |tidied| {
-                    if !polish {
-                        return None;
-                    }
-                    let glossary: Vec<String> = dictionary.iter().map(|d| d.word.clone()).collect();
-                    app.polisher.polish(tidied, &glossary).ok()
-                })
-            });
-            // A timeout stops the helper; bring it back for the next dictation.
-            if polish && !app.polisher.is_loaded() {
-                app.load_polish();
+            if purpose == Key::Edit {
+                return app.edit_selection(&samples, &language);
             }
-            app.finish(result, samples, duration);
+            // The style is looked up now, not when recording began: the text goes to whatever has
+            // focus at the end, and a dictation started from the hams window began with hams in front.
+            let result = app.transcript(&app.transcriber, &samples, &language, platform::frontmost_app);
+            app.finish(result, samples, duration, !only_if_forgotten);
         });
     }
 
-    fn finish(self: &Arc<Self>, result: Result<text::Applied, String>, samples: Vec<f32>, duration: f64) {
+    /// Recognises `samples` and finishes the text the way the settings say. `target` names the
+    /// app whose style applies and is asked once the words are known.
+    fn transcript(
+        self: &Arc<Self>,
+        transcriber: &Transcriber,
+        samples: &[f32],
+        language: &str,
+        target: impl FnOnce() -> Option<String>,
+    ) -> Result<text::Applied, String> {
+        let dictionary = self.lock().dictionary.clone();
+        let raw = transcriber.transcribe(samples, language, &text::prompt(&dictionary))?;
+        let target = target();
+        let (snippets, finish, polish) = {
+            let inner = self.lock();
+            let finish = text::Finish {
+                tidy: inner.settings.tidy,
+                spoken: inner.settings.spoken_formatting,
+                style: inner.settings.style_for(target.as_deref()),
+            };
+            (inner.snippets.clone(), finish, inner.settings.polish && inner.polish_status == ModelStatus::Ready)
+        };
+        let applied = text::apply_with(&dictionary, &snippets, finish, &raw, |tidied| {
+            if !polish {
+                return None;
+            }
+            self.polisher.polish(tidied, &glossary(&dictionary)).ok()
+        });
+        self.revive_polish();
+        Ok(applied)
+    }
+
+    /// A timeout stops the helper; bring it back for next time.
+    fn revive_polish(self: &Arc<Self>) {
+        let expected = self.lock().polish_status == ModelStatus::Ready;
+        if expected && !self.polisher.is_loaded() {
+            self.load_polish();
+        }
+    }
+
+    // MARK: Rewriting selected text
+
+    fn edit_selection(self: &Arc<Self>, samples: &[f32], language: &str) {
+        let result = self.try_edit(samples, language);
+        trace(|| format!("rewrite finished: {result:?}"));
+        self.revive_polish();
+        self.lock().phase = Phase::Idle;
+        match result {
+            Ok(None) => self.emit_status(),
+            Ok(Some(notice)) => self.flash(notice),
+            Err(why) => self.flash(why),
+        }
+    }
+
+    /// Changes the selected text the way the recording asks. Returns something to tell the
+    /// user when the result could not simply be put in place.
+    fn try_edit(&self, samples: &[f32], language: &str) -> Result<Option<&'static str>, String> {
+        let selected = platform::copy_selection()?;
+        trace(|| format!("selected {} words", text::word_count(&selected)));
+        if text::word_count(&selected) > EDIT_MAX_WORDS {
+            return Err(format!("Select up to {EDIT_MAX_WORDS} words"));
+        }
+        let dictionary = self.lock().dictionary.clone();
+        let raw = self.transcriber.transcribe(samples, language, &text::prompt(&dictionary))?;
+        let instruction = text::apply_with(&dictionary, &[], text::Finish::default(), &raw, |_| None).text;
+        trace(|| format!("asked for {instruction:?}"));
+        if instruction.is_empty() {
+            return Err("Didn't catch that".into());
+        }
+        if text::asks_to_translate(&instruction) {
+            return Err("Translating isn't supported yet".into());
+        }
+        let edited = self.polisher.edit(selected.trim(), &instruction, &glossary(&dictionary)).map_err(|why| {
+            trace(|| format!("model: {why}"));
+            "Couldn't rewrite that".to_owned()
+        })?;
+        trace(|| format!("model answered with {} words", text::word_count(&edited)));
+        if edited.is_empty() || edited == selected.trim() {
+            return Err("Nothing changed".into());
+        }
+        let edited = text::with_edges_of(&selected, &edited);
+
+        // A terminal cannot replace its selection: pasting would add to the command line, where
+        // a line break can run it.
+        if platform::frontmost_app().is_some_and(|app| is_terminal(&app)) {
+            platform::copy(&edited)?;
+            return Ok(Some("Copied — press ⌘V to paste"));
+        }
+
+        // The model takes seconds. Only replace the text if it is still what is selected.
+        let auto_paste = self.lock().settings.auto_paste;
+        if auto_paste && platform::copy_selection().is_ok_and(|now| now == selected) && platform::paste(&edited).is_ok()
+        {
+            return Ok(None);
+        }
+        platform::copy(&edited)?;
+        Ok(Some(if auto_paste { "Copied — the selection changed" } else { "Copied to clipboard" }))
+    }
+
+    fn finish(
+        self: &Arc<Self>,
+        result: Result<text::Applied, String>,
+        samples: Vec<f32>,
+        duration: f64,
+        deliver: bool,
+    ) {
         self.lock().phase = Phase::Idle;
         let applied = match result {
             Err(why) => return self.flash(why),
@@ -661,6 +806,14 @@ impl App {
             Ok(a) => a,
         };
         let transcript = applied.text;
+        if transcript.trim().is_empty() {
+            // Only "new line": worth typing, not worth remembering.
+            self.emit_status();
+            if deliver {
+                self.deliver(&transcript);
+            }
+            return;
+        }
 
         let mut entry = Entry {
             id: core::new_id(),
@@ -672,6 +825,7 @@ impl App {
             app: None,
             dict_fixes: applied.dict_fixes,
             tidy_fixes: applied.tidy_fixes,
+            previous: None,
         };
         let keep_audio = {
             let mut inner = self.lock();
@@ -691,10 +845,15 @@ impl App {
         }
         self.emit_entries();
         self.emit_status();
-        self.deliver(&transcript);
+        if deliver {
+            self.deliver(&transcript);
+        } else {
+            self.flash("Stopped after 10 min — see History");
+        }
     }
 
     fn deliver(self: &Arc<Self>, transcript: &str) {
+        let typed = if transcript.ends_with('\n') { transcript.to_owned() } else { format!("{transcript} ") };
         // Inside hams itself the window decides: it types into a focused text field,
         // and otherwise asks for the text to be copied.
         let own_window = self
@@ -702,7 +861,7 @@ impl App {
             .get_webview_window("main")
             .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
         if own_window {
-            let _ = self.handle.emit_to("main", "insert", format!("{transcript} "));
+            let _ = self.handle.emit_to("main", "insert", typed);
             return;
         }
 
@@ -711,7 +870,7 @@ impl App {
             (inner.settings.auto_paste, inner.input_trusted)
         };
         if auto_paste && trusted {
-            if let Err(why) = platform::paste(&format!("{transcript} ")) {
+            if let Err(why) = platform::paste(&typed) {
                 let _ = platform::copy(transcript);
                 self.flash(format!("Copied — {why}"));
             }
@@ -737,6 +896,85 @@ impl App {
             disk::save(&inner.entries, "history.json");
         }
         self.emit_entries();
+    }
+
+    /// Transcribes a kept recording again, perhaps with another model or language. Only the
+    /// history changes; nothing is typed.
+    pub fn retry_entry(self: &Arc<Self>, id: &str, model: &str, language: String) {
+        let info = ModelInfo::named(model);
+        let language = if info.english_only() { "en".to_owned() } else { language };
+        let (file, target, loaded) = {
+            let mut inner = self.lock();
+            let Some((file, target)) =
+                inner.entries.iter().find(|e| e.id == id).and_then(|e| Some((e.audio_file.clone()?, e.app.clone())))
+            else {
+                return;
+            };
+            if inner.phase != Phase::Idle {
+                drop(inner);
+                return self.flash("Busy — try again in a moment");
+            }
+            if !info.is_downloaded() {
+                drop(inner);
+                return self.flash("Download that model first");
+            }
+            inner.phase = Phase::Transcribing;
+            inner.purpose = Key::Dictate;
+            (file, target, inner.model_status == ModelStatus::Ready && inner.settings.model == info.name)
+        };
+        self.emit_status();
+        let app = self.clone();
+        let id = id.to_owned();
+        std::thread::spawn(move || {
+            let result = audio::read_wav(&paths::audio().join(file)).and_then(|samples| {
+                if loaded {
+                    return app.transcript(&app.transcriber, &samples, &language, || target);
+                }
+                // Another model is loaded beside the usual one, and dropped straight after.
+                let other = Transcriber::new(false);
+                other.load(&info.local_path().to_string_lossy())?;
+                app.transcript(&other, &samples, &language, || target)
+            });
+            app.lock().phase = Phase::Idle;
+            match result {
+                Err(why) => app.flash(why),
+                Ok(new) if new.text.trim().is_empty() => app.flash("Didn't catch that"),
+                Ok(new) => {
+                    let changed = app.change_entry(&id, |entry| {
+                        let changed = entry.text != new.text;
+                        if changed {
+                            entry.replace(new);
+                        }
+                        changed
+                    });
+                    app.flash(if changed { "Transcript updated" } else { "Same result" });
+                }
+            }
+        });
+    }
+
+    /// Goes back to what an entry said before it was retried.
+    pub fn restore_entry(&self, id: &str) {
+        self.change_entry(id, |entry| {
+            entry.restore();
+            true
+        });
+    }
+
+    /// Runs `change` on one entry, and saves and shows the history if it returns true.
+    fn change_entry(&self, id: &str, change: impl FnOnce(&mut Entry) -> bool) -> bool {
+        let changed = {
+            let mut inner = self.lock();
+            let changed = inner.entries.iter_mut().find(|e| e.id == id).is_some_and(change);
+            if changed {
+                disk::save(&inner.entries, "history.json");
+            }
+            changed
+        };
+        if changed {
+            self.emit_entries();
+        }
+        changed
     }
 
     pub fn clear_history(&self) {
@@ -805,15 +1043,22 @@ impl App {
         if !platform::hotkey_options().iter().any(|k| k.id == settings.hotkey) {
             settings.hotkey = platform::hotkey_options()[0].id.to_owned();
         }
+        // One key cannot do both.
+        if settings.edit_hotkey == settings.hotkey {
+            settings.edit_hotkey.clear();
+        }
         settings.model = ModelInfo::named(&settings.model).name.to_owned();
         settings.polish_model = PolishModel::named(&settings.polish_model).name.to_owned();
         let (model_changed, polish_changed) = {
             let mut inner = self.lock();
             let model_changed = inner.settings.model != settings.model;
-            let polish_changed =
-                inner.settings.polish != settings.polish || inner.settings.polish_model != settings.polish_model;
+            let polish_changed = inner.settings.needs_polish_model() != settings.needs_polish_model()
+                || inner.settings.polish_model != settings.polish_model;
             if inner.settings.hotkey != settings.hotkey {
                 platform::set_hotkey(&settings.hotkey);
+            }
+            if inner.settings.edit_hotkey != settings.edit_hotkey {
+                platform::set_edit_hotkey(&settings.edit_hotkey);
             }
             inner.settings = settings;
             disk::save(&inner.settings, "settings.json");
@@ -830,6 +1075,24 @@ impl App {
     }
 }
 
+/// Prints a step to the terminal in development builds. Never the text being worked on.
+fn trace(message: impl FnOnce() -> String) {
+    if cfg!(debug_assertions) {
+        eprintln!("hams: {}", message());
+    }
+}
+
+/// Whether `app`, a macOS display name, is a terminal.
+fn is_terminal(app: &str) -> bool {
+    const TERMINALS: [&str; 9] =
+        ["Terminal", "iTerm", "iTerm2", "Warp", "Ghostty", "kitty", "Alacritty", "WezTerm", "Hyper"];
+    TERMINALS.iter().any(|name| name.eq_ignore_ascii_case(app))
+}
+
+fn glossary(dictionary: &[DictWord]) -> Vec<String> {
+    dictionary.iter().map(|d| d.word.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::HotkeyEvent::{Cancel, Press, Release};
@@ -838,6 +1101,12 @@ mod tests {
     fn actions(press_to_toggle: bool, events: &[HotkeyEvent]) -> Vec<KeyAction> {
         let mut held = false;
         events.iter().filter_map(|e| key_action(press_to_toggle, &mut held, *e)).collect()
+    }
+
+    #[test]
+    fn terminals_are_recognised() {
+        assert!(is_terminal("Terminal") && is_terminal("iTerm2") && is_terminal("Kitty"));
+        assert!(!is_terminal("Notes") && !is_terminal("Google Chrome"));
     }
 
     #[test]

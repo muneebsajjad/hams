@@ -16,6 +16,8 @@ export interface Entry {
   dictFixes?: number;
   /** Filler and repeated words removed from this transcript. */
   tidyFixes?: number;
+  /** What this entry said before it was transcribed again. */
+  previous?: { text: string };
 }
 
 export interface DictWord {
@@ -41,12 +43,15 @@ export interface Settings {
   hotkey: string;
   /** Press the key once to start and again to stop, instead of holding it down. */
   pressToToggle: boolean;
+  /** Key that rewrites the selected text as asked; empty is off. */
+  editHotkey: string;
   model: string;
   language: string;
   autoPaste: boolean;
   keepAudio: boolean;
   sounds: boolean;
   tidy: boolean;
+  spokenFormatting: boolean;
   polish: boolean;
   polishModel: string;
   /** Used in every app without its own entry in `appStyles`. */
@@ -65,6 +70,10 @@ export interface Model {
 
 export interface Status {
   phase: Phase;
+  /** The recording is an instruction for changing the selected text. */
+  editing: boolean;
+  /** Seconds after which a recording stops by itself. */
+  recordingLimit: number;
   notice: string | null;
   modelStatus: ModelStatus;
   modelError: string | null;
@@ -99,6 +108,8 @@ export const api = {
   setSnippets: (snippets: Snippet[]) => invoke<void>("set_snippets", { snippets }),
   setScratchpad: (text: string) => invoke<void>("set_scratchpad", { text }),
   deleteEntry: (id: string) => invoke<void>("delete_entry", { id }),
+  retryEntry: (id: string, model: string, language: string) => invoke<void>("retry_entry", { id, model, language }),
+  restoreEntry: (id: string) => invoke<void>("restore_entry", { id }),
   clearHistory: () => invoke<void>("clear_history"),
   copyText: (text: string) => invoke<void>("copy_text", { text }),
   readAudio: (file: string) => invoke<ArrayBuffer>("read_audio", { file }),

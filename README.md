@@ -131,6 +131,8 @@ the transcript is still on the clipboard.
   Pressing any other key while holding cancels. Holds under 0.3 s are ignored.
 - Prefer not to hold it? Set **To record** to *Press to start and stop* in Settings: press
   the key once, speak, press it again. Shortcuts that use the same key still work meanwhile.
+- The indicator shows how long you have been recording. A recording left running stops
+  after 10 minutes; its text goes to the history and is not typed.
 - The **Dictate** button and the tray item toggle hands-free recording. Escape cancels.
 - **Tidy long dictations** (Settings, on by default) — from four sentences up, filler
   sounds ("um", "uh") and immediate repeats ("the the", "we need to, we need to") are
@@ -143,6 +145,15 @@ the transcript is still on the clipboard.
   "four gigs"). The rewrite is only used if it is still what you said — about the same
   length, the same words, nothing dropped or added; otherwise hams keeps the rule-tidied
   text. So a model that answers your question instead of cleaning it is ignored.
+- **Spoken formatting** (Settings, on by default) — "new line", "new paragraph" and
+  "bullet point" lay out the text. "A new line of shoes" stays as said. English only.
+- **Transcribe again** — on any history item with its audio kept: try another model or
+  language, or the same one after adding a word to the dictionary. You can go back.
+- **Rewrite selected text** (macOS; Settings, off by default) — select text in any app, use
+  the rewrite key and say how to change it: "make this shorter", "turn it into a list".
+  Runs on the cleanup model, on this computer. If the selection changes meanwhile the
+  result is copied instead, as it always is in a terminal. Up to 300 words; it does not
+  translate.
 - **Styles** (Settings) — how the text is written out: *Standard* as transcribed, *Casual*
   without the final full stop, *Very casual* also in lower case. On macOS each app can have
   its own, say Casual in Slack and Standard in Mail; on Linux one style applies everywhere.

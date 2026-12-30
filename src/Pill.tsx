@@ -23,6 +23,15 @@ export function Pill() {
     if (phase !== "recording") setLevels(SILENT);
   }, [phase]);
 
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (phase !== "recording") return;
+    const started = Date.now();
+    setSeconds(0);
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 250);
+    return () => clearInterval(timer);
+  }, [phase]);
+
   if (!status || (!status.notice && phase === "idle")) return null;
 
   return (
@@ -31,17 +40,20 @@ export function Pill() {
         <span>{status.notice}</span>
       ) : phase === "recording" ? (
         <>
-          <span className="pill-dot" />
+          <span className={`pill-dot${status.editing ? " editing" : ""}`} />
           <span className="pill-bars">
             {levels.map((level, i) => (
               <span key={i} style={{ height: 4 + level * 20 }} />
             ))}
           </span>
+          <span className={`pill-time${seconds >= status.recordingLimit - 60 ? " ending" : ""}`}>
+            {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+          </span>
         </>
       ) : (
         <>
           <span className="spinner" />
-          <span>Transcribing</span>
+          <span>{status.editing ? "Rewriting" : "Transcribing"}</span>
         </>
       )}
     </div>

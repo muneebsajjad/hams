@@ -24,6 +24,24 @@ pub fn meter(samples: &[f32]) -> f32 {
     ((db + 55.0) / 45.0).clamp(0.0, 1.0)
 }
 
+/// Whether 16 kHz `samples` hold enough sound to be a spoken word. A key click or a bump of
+/// the desk is loud but over in a few hundredths of a second, so this adds up how long the
+/// sound lasts instead of looking at the peak.
+pub fn has_speech(samples: &[f32]) -> bool {
+    const FRAME: usize = SAMPLE_RATE as usize * 30 / 1000;
+    const AUDIBLE: f32 = 0.003; // quiet speech into a laptop microphone is about 0.005
+    const MIN_FRAMES: usize = 7; // 0.2 s; a short "no" lasts about 0.4 s
+    if samples.is_empty() {
+        return false;
+    }
+    let offset = samples.iter().sum::<f32>() / samples.len() as f32;
+    let audible = |frame: &&[f32; FRAME]| {
+        let power = frame.iter().map(|s| (s - offset).powi(2)).sum::<f32>() / FRAME as f32;
+        power.sqrt() > AUDIBLE
+    };
+    samples.as_chunks::<FRAME>().0.iter().filter(audible).count() >= MIN_FRAMES
+}
+
 /// Band-limited resampling to 16 kHz (Hann-windowed sinc), so downsampling a 44.1 or
 /// 48 kHz microphone does not fold high frequencies back into the speech band.
 pub fn resample(input: &[f32], from_rate: u32) -> Vec<f32> {
@@ -307,6 +325,24 @@ mod tests {
         assert_eq!(back.len(), original.len());
         let worst = original.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(worst < 1e-3, "16-bit round trip error {worst}");
+    }
+
+    #[test]
+    fn clicks_and_silence_are_not_speech() {
+        assert!(!has_speech(&[]));
+        assert!(!has_speech(&[0.0; 32_000]));
+        assert!(!has_speech(&[0.05; 32_000]), "a constant offset is silence");
+        let mut click = vec![0.0; 32_000];
+        click[8_000..9_000].copy_from_slice(&tone(440.0, 16_000, 1.0)[..1_000]);
+        assert!(!has_speech(&click));
+    }
+
+    #[test]
+    fn a_short_quiet_word_is_speech() {
+        let mut word = vec![0.0; 16_000];
+        let voice: Vec<f32> = tone(200.0, 16_000, 0.3).iter().map(|s| s * 0.02).collect();
+        word[4_000..4_000 + voice.len()].copy_from_slice(&voice);
+        assert!(has_speech(&word));
     }
 
     #[test]

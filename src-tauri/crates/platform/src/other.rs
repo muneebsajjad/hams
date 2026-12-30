@@ -30,6 +30,10 @@ pub fn send_paste() -> Result<(), String> {
     Err("Typing into other apps is not available on this system".into())
 }
 
+pub fn send_copy() -> Result<(), String> {
+    Err("Rewriting selected text is not available on this system".into())
+}
+
 pub fn frontmost_app() -> Option<String> {
     None
 }

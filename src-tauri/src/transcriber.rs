@@ -44,6 +44,7 @@ impl Transcriber {
         Ok(())
     }
 
+    /// Returns an empty string when nothing was said.
     /// `samples` must be 16 kHz mono. `language` is an ISO code or "auto".
     pub fn transcribe(&self, samples: &[f32], language: &str, prompt: &str) -> Result<String, String> {
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -78,11 +79,18 @@ impl Transcriber {
         loaded.state.full(params, &samples).map_err(|e| format!("Transcription failed ({e})"))?;
 
         let mut out = String::new();
+        let (mut certainty, mut tokens) = (0.0, 0);
         for segment in loaded.state.as_iter() {
+            for token in (0..segment.n_tokens()).filter_map(|i| segment.get_token(i)) {
+                certainty += token.token_probability();
+                tokens += 1;
+            }
             if let Ok(piece) = segment.to_str_lossy() {
                 out.push_str(&piece);
             }
         }
-        Ok(text::clean(&out))
+        let said = text::clean(&out);
+        let made_up = text::is_made_up(&said, certainty / tokens.max(1) as f32);
+        Ok(if made_up { String::new() } else { said })
     }
 }

@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { api, type Entry } from "./api";
 import { EmptyNote, IconButton, type Section } from "./App";
-import { AlertIcon, CopyIcon, MicFillIcon, PlayIcon, SearchIcon, StopIcon, TrashIcon, WaveIcon } from "./icons";
+import { AlertIcon, CopyIcon, MicFillIcon, PlayIcon, RetryIcon, SearchIcon, StopIcon, TrashIcon, WaveIcon } from "./icons";
+import { LANGUAGES } from "./Settings";
 import { useStore } from "./store";
 
 const DAY = 86_400_000;
@@ -138,7 +139,8 @@ function Stat({ value, label }: { value: string; label: string }) {
 }
 
 function EntryRow({ entry }: { entry: Entry }) {
-  const { playingId, play } = useStore();
+  const { status, playingId, play } = useStore();
+  const [retrying, setRetrying] = useState(false);
   const playing = playingId === entry.id;
   const time = new Date(entry.date).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   return (
@@ -147,11 +149,27 @@ function EntryRow({ entry }: { entry: Entry }) {
         <div>{time}</div>
         {entry.app && <div className="faint">{entry.app}</div>}
       </div>
-      <div className="entry-text">{entry.text}</div>
+      <div className="entry-text">
+        <div className="said">{entry.text}</div>
+        {retrying && <RetryForm entry={entry} close={() => setRetrying(false)} />}
+        {entry.previous && !retrying && (
+          <div className="retry muted small">
+            Transcribed again
+            <button className="button" onClick={() => api.restoreEntry(entry.id)}>
+              Go back to the original
+            </button>
+          </div>
+        )}
+      </div>
       <div className="entry-actions">
         {entry.audioFile && (
           <IconButton label={playing ? "Stop" : "Play recording"} onClick={() => play(entry)}>
             {playing ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+          </IconButton>
+        )}
+        {entry.audioFile && status.phase === "idle" && (
+          <IconButton label="Transcribe again" onClick={() => setRetrying(!retrying)}>
+            <RetryIcon size={15} />
           </IconButton>
         )}
         <IconButton label="Copy" onClick={() => api.copyText(entry.text)}>
@@ -161,6 +179,51 @@ function EntryRow({ entry }: { entry: Entry }) {
           <TrashIcon size={15} />
         </IconButton>
       </div>
+    </div>
+  );
+}
+
+function RetryForm({ entry, close }: { entry: Entry; close: () => void }) {
+  const { status } = useStore();
+  const { settings } = status;
+  const [model, setModel] = useState(settings.model);
+  const [language, setLanguage] = useState(settings.language);
+  const models = status.models.filter((m) => m.downloaded);
+  const englishOnly = models.find((m) => m.name === model)?.englishOnly ?? false;
+  return (
+    <div className="retry">
+      <select aria-label="Model" value={model} onChange={(e) => setModel(e.target.value)}>
+        {models.map((m) => (
+          <option key={m.name} value={m.name}>
+            {m.title}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="Language"
+        value={englishOnly ? "en" : language}
+        disabled={englishOnly}
+        onChange={(e) => setLanguage(e.target.value)}
+      >
+        {LANGUAGES.map(([code, name]) => (
+          <option key={code} value={code}>
+            {name}
+          </option>
+        ))}
+      </select>
+      <button
+        className="button"
+        disabled={models.length === 0 || status.phase !== "idle"}
+        onClick={() => {
+          api.retryEntry(entry.id, model, language);
+          close();
+        }}
+      >
+        Transcribe again
+      </button>
+      <button className="button" onClick={close}>
+        Cancel
+      </button>
     </div>
   );
 }

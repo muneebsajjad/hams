@@ -29,6 +29,38 @@ pub struct Entry {
     /// How many filler and repeated words were removed from this transcript.
     #[serde(default)]
     pub tidy_fixes: usize,
+    /// What this entry said before it was transcribed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Previous>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Previous {
+    pub text: String,
+    pub dict_fixes: usize,
+    pub tidy_fixes: usize,
+}
+
+impl Entry {
+    /// Takes on a new transcript and remembers the one it replaces.
+    pub fn replace(&mut self, new: text::Applied) {
+        self.previous = Some(Previous {
+            text: std::mem::replace(&mut self.text, new.text),
+            dict_fixes: std::mem::replace(&mut self.dict_fixes, new.dict_fixes),
+            tidy_fixes: std::mem::replace(&mut self.tidy_fixes, new.tidy_fixes),
+        });
+        self.words = text::word_count(&self.text);
+    }
+
+    pub fn restore(&mut self) {
+        if let Some(old) = self.previous.take() {
+            self.words = text::word_count(&old.text);
+            self.text = old.text;
+            self.dict_fixes = old.dict_fixes;
+            self.tidy_fixes = old.tidy_fixes;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,6 +105,8 @@ pub struct Settings {
     pub hotkey: String,
     /// Press the key once to start and again to stop, instead of holding it down.
     pub press_to_toggle: bool,
+    /// Key that rewrites the selected text as asked; empty is off.
+    pub edit_hotkey: String,
     pub model: String,
     pub language: String,
     pub auto_paste: bool,
@@ -80,6 +114,8 @@ pub struct Settings {
     pub sounds: bool,
     /// Remove filler words and repeats from longer dictations.
     pub tidy: bool,
+    /// Turn "new line", "new paragraph" and "bullet point" into formatting.
+    pub spoken_formatting: bool,
     /// Also rewrite longer dictations with the local cleanup model.
     pub polish: bool,
     pub polish_model: String,
@@ -89,6 +125,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether anything switched on needs the cleanup model in memory.
+    pub fn needs_polish_model(&self) -> bool {
+        self.polish || !self.edit_hotkey.is_empty()
+    }
+
     pub fn style_for(&self, app: Option<&str>) -> Style {
         app.and_then(|app| self.app_styles.iter().find(|s| s.app == app)).map_or(self.style, |s| s.style)
     }
@@ -99,12 +140,14 @@ impl Default for Settings {
         Settings {
             hotkey: hams_platform::hotkey_options()[0].id.to_owned(),
             press_to_toggle: false,
+            edit_hotkey: String::new(),
             model: String::new(),
             language: "en".into(),
             auto_paste: true,
             keep_audio: true,
             sounds: true,
             tidy: true,
+            spoken_formatting: true,
             polish: false,
             polish_model: POLISH_MODELS[0].name.to_owned(),
             style: Style::Standard,
@@ -252,6 +295,20 @@ pub mod text {
         spaces.replace_all(&stripped, " ").trim().to_owned()
     }
 
+    /// Whether `text` is what the speech model makes up when nobody spoke. It learned from video
+    /// subtitles, so noise comes out as "Thank you." or "you". `confidence` (0...1) is how sure
+    /// the model was, which tells a made-up "Thank you" from a spoken one.
+    pub fn is_made_up(text: &str, confidence: f32) -> bool {
+        const SURE: f32 = 0.8;
+        match bare_words(text).join(" ").as_str() {
+            "" | "you" | "thanks for watching" | "thank you for watching" => true,
+            "thank you" | "thanks" | "thank you very much" | "thank you so much" | "bye" | "bye bye" => {
+                confidence < SURE
+            }
+            _ => false,
+        }
+    }
+
     pub fn word_count(text: &str) -> usize {
         text.split_whitespace().count()
     }
@@ -273,13 +330,22 @@ pub mod text {
         pub tidy_fixes: usize,
     }
 
+    /// How a transcript is to be finished.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Finish {
+        pub tidy: bool,
+        /// Turn "new line", "new paragraph" and "bullet point" into formatting.
+        pub spoken: bool,
+        pub style: Style,
+    }
+
     /// Applies "heard as → correct" replacements, tidies long dictations when `tidy`
     /// is on, then expands snippets. A transcript that is nothing but a snippet
     /// trigger is replaced outright. Snippet text is inserted last so it is never
     /// tidied or restyled.
     #[cfg(test)]
     pub fn apply(dict: &[DictWord], snippets: &[Snippet], tidy: bool, input: &str) -> Applied {
-        apply_with(dict, snippets, tidy, Style::Standard, input, |_| None)
+        apply_with(dict, snippets, Finish { tidy, ..Finish::default() }, input, |_| None)
     }
 
     /// As `apply`, with a `polish` step for long dictations: it is handed the tidied
@@ -288,8 +354,7 @@ pub mod text {
     pub fn apply_with(
         dict: &[DictWord],
         snippets: &[Snippet],
-        tidy: bool,
-        style: Style,
+        finish: Finish,
         input: &str,
         polish: impl FnOnce(&str) -> Option<String>,
     ) -> Applied {
@@ -307,20 +372,134 @@ pub mod text {
             }
         }
         let mut tidy_fixes = 0;
-        if is_long(&text) {
-            if tidy {
-                (text, tidy_fixes) = tidy_up(&text);
-            }
-            if let Some(polished) = polish(&text).and_then(|p| faithful(&text, &p)) {
-                tidy_fixes += words_changed(&text, &polished);
-                text = polished;
+        let long = is_long(&text);
+        let mut pieces = if finish.spoken { split_spoken(&text) } else { vec![(Break::None, text)] };
+        if long && finish.tidy {
+            // Piece by piece, so that saying "new line, new line" is not taken for a stumble.
+            for (_, piece) in &mut pieces {
+                let (tidied, removed) = tidy_up(piece);
+                *piece = tidied;
+                tidy_fixes += removed;
             }
         }
-        text = restyle(&text, style);
+        // The model writes one paragraph and would lose a layout that was asked for.
+        if let (true, [(Break::None, piece)]) = (long, pieces.as_mut_slice()) {
+            if let Some(polished) = polish(piece).and_then(|p| faithful(piece, &p)) {
+                tidy_fixes += words_changed(piece, &polished);
+                *piece = polished;
+            }
+        }
+        let mut text = restyle(&lay_out(&pieces), finish.style);
         for s in snippets.iter().filter(|s| !s.trigger.is_empty()) {
             text = replace_phrase(&s.trigger, &s.expansion, &text).0;
         }
         Applied { text, dict_fixes, tidy_fixes }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Break {
+        None,
+        Line,
+        Paragraph,
+        Bullet,
+    }
+
+    /// Words before "new line" that make it something talked about: "a new line of shoes".
+    const TALKED_ABOUT_BEFORE: &[&str] = &[
+        "a", "an", "the", "this", "that", "these", "each", "every", "another", "any", "no", "one", "first", "second",
+        "third", "next", "last", "whole", "entire", "single", "my", "your", "our", "their", "his", "her", "its", "of",
+        "per", "with", "without", "brand",
+    ];
+    /// The same for the word after, when there was no pause in between.
+    const TALKED_ABOUT_AFTER: &[&str] =
+        &["of", "about", "for", "is", "was", "are", "will", "would", "should", "character", "characters", "break"];
+
+    /// Cuts a transcript at the spoken commands. Each piece carries the break that goes before it.
+    fn split_spoken(text: &str) -> Vec<(Break, String)> {
+        static COMMANDS: OnceLock<Regex> = OnceLock::new();
+        let commands =
+            COMMANDS.get_or_init(|| Regex::new(r"(?i)\b(?:(new ?line)|(new ?paragraph)|(bullet ?point))\b").unwrap());
+        let mut pieces = Vec::new();
+        let mut kind = Break::None;
+        let mut from = 0;
+        for found in commands.captures_iter(text) {
+            let whole = found.get(0).expect("group 0 is the match");
+            let (before, after) = (&text[..whole.start()], &text[whole.end()..]);
+            let stuck_on =
+                |c: Option<char>| c.is_some_and(|c| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '-' | '/'));
+            let paused_before = before.trim_end().ends_with(['.', ',', ';', ':', '!', '?', '…']);
+            let word_before = before.split_whitespace().next_back().map(core_of).unwrap_or_default();
+            let word_after = after.split_whitespace().next().map(core_of).unwrap_or_default();
+            let runs_on = after.starts_with(char::is_whitespace);
+            if stuck_on(before.chars().next_back())
+                || stuck_on(after.chars().next())
+                || (!paused_before && TALKED_ABOUT_BEFORE.contains(&word_before.as_str()))
+                || (runs_on && TALKED_ABOUT_AFTER.contains(&word_after.as_str()))
+            {
+                continue;
+            }
+            pieces.push((kind, text[from..whole.start()].to_owned()));
+            kind = if found.get(1).is_some() {
+                Break::Line
+            } else if found.get(2).is_some() {
+                Break::Paragraph
+            } else {
+                Break::Bullet
+            };
+            // The recogniser punctuates the command itself: "Milk. New line. Eggs."
+            from = text.len() - after.trim_start_matches(['.', ',', ';', ':', '!', '?', '…', ' ']).len();
+        }
+        pieces.push((kind, text[from..].to_owned()));
+        pieces
+    }
+
+    fn lay_out(pieces: &[(Break, String)]) -> String {
+        if let [(Break::None, only)] = pieces {
+            return only.clone();
+        }
+        let mut out = String::new();
+        for (kind, piece) in pieces {
+            out.push_str(match kind {
+                Break::None => "",
+                Break::Line => "\n",
+                Break::Paragraph => "\n\n",
+                Break::Bullet if out.is_empty() || out.ends_with('\n') => "- ",
+                Break::Bullet => "\n- ",
+            });
+            let mut piece = piece.trim().trim_end_matches([',', ';']);
+            if *kind == Break::Bullet && !piece.split_whitespace().rev().skip(1).any(ends_sentence) {
+                piece = drop_final_stop(piece);
+            }
+            let first = piece.split_whitespace().next().unwrap_or_default();
+            // Leaves "iPhone" alone.
+            if *kind != Break::None && !first.chars().any(char::is_uppercase) {
+                out.push_str(&capitalize(piece));
+            } else {
+                out.push_str(piece);
+            }
+        }
+        out
+    }
+
+    /// Whether an edit asks for another language, which the small model gets wrong: it
+    /// loses facts without any sign that it did.
+    pub fn asks_to_translate(instruction: &str) -> bool {
+        static ASKS: OnceLock<Regex> = OnceLock::new();
+        ASKS.get_or_init(|| {
+            Regex::new(
+                r"(?i)\btranslat|\b(?:in|into|to) (?:english|urdu|hindi|arabic|persian|farsi|punjabi|bengali|turkish|spanish|french|german|italian|portuguese|dutch|russian|chinese|mandarin|japanese|korean)\b",
+            )
+            .unwrap()
+        })
+        .is_match(instruction)
+    }
+
+    /// Puts the white space around `original` back around `edited`, so replacing a selected
+    /// line does not join it to the next one.
+    pub fn with_edges_of(original: &str, edited: &str) -> String {
+        let start = &original[..original.len() - original.trim_start().len()];
+        let end = &original[original.trim_end().len()..];
+        format!("{start}{}{end}", edited.trim())
     }
 
     pub fn restyle(text: &str, style: Style) -> String {
@@ -559,10 +738,112 @@ mod tests {
         Snippet { id: new_id(), trigger: trigger.into(), expansion: expansion.into() }
     }
 
+    const TIDY: Finish = Finish { tidy: true, spoken: false, style: Style::Standard };
+    const LOWER: Finish = Finish { tidy: false, spoken: false, style: Style::VeryCasual };
+    const SPOKEN: Finish = Finish { tidy: true, spoken: true, style: Style::Standard };
+
+    fn spoken(said: &str) -> String {
+        apply_with(&[], &[], SPOKEN, said, |_| None).text
+    }
+
+    #[test]
+    fn spoken_breaks_become_layout() {
+        assert_eq!(spoken("Hi Sara. New line. The build is ready."), "Hi Sara.\nThe build is ready.");
+        assert_eq!(spoken("Hi Sara, new paragraph, the build is ready."), "Hi Sara\n\nThe build is ready.");
+        assert_eq!(spoken("buy milk new line buy eggs"), "buy milk\nBuy eggs");
+        assert_eq!(spoken("Done. Newline iPhone next"), "Done.\niPhone next");
+        assert_eq!(
+            spoken("Shopping list: bullet point milk, bullet point eggs. Bullet point. Bread."),
+            "Shopping list:\n- Milk\n- Eggs\n- Bread"
+        );
+        assert_eq!(spoken("Bullet point milk. New line, bullet point eggs."), "- Milk\n- Eggs");
+        assert_eq!(spoken("New line."), "\n");
+        // As the Base model really writes them.
+        assert_eq!(spoken("Hi Sarah, New Line. The build is ready."), "Hi Sarah\nThe build is ready.");
+        assert_eq!(
+            spoken("shopping list bulletpoint milk bulletpoint eggs bulletpoint bread"),
+            "shopping list\n- Milk\n- Eggs\n- Bread"
+        );
+    }
+
+    #[test]
+    fn talking_about_lines_is_not_a_command() {
+        for said in [
+            "We launched a new line of shoes.",
+            "Add a new paragraph about pricing.",
+            "The first bullet point is wrong.",
+            "Use bullet points here.",
+            "It is a brand new line.",
+            "Type \"new line\" to test it.",
+            "New line of products next week.",
+        ] {
+            assert_eq!(spoken(said), said);
+        }
+    }
+
+    #[test]
+    fn spoken_breaks_survive_tidying_and_skip_the_model() {
+        let said = "One. Um, two. New line, new line. I I think three. Four.";
+        let applied = apply_with(&[], &[], SPOKEN, said, |_| panic!("the model would flatten the layout"));
+        assert_eq!(applied.text, "One. Two.\n\nI think three. Four.");
+        assert_eq!(applied.tidy_fixes, 2);
+        assert_eq!(apply_with(&[], &[], TIDY, "Hi. New line. Bye.", |_| None).text, "Hi. New line. Bye.");
+    }
+
+    #[test]
+    fn translation_requests_are_recognised() {
+        for asked in ["Translate this.", "Put it into Urdu", "say it in Spanish please", "translation to French"] {
+            assert!(asks_to_translate(asked), "{asked}");
+        }
+        for asked in ["Make it shorter.", "Fix the English", "Mention the French team"] {
+            assert!(!asks_to_translate(asked), "{asked}");
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_white_space_around_the_selection() {
+        assert_eq!(with_edges_of("  a line\n", "A line."), "  A line.\n");
+        assert_eq!(with_edges_of("word", " Word "), "Word");
+    }
+
+    #[test]
+    fn a_retried_entry_can_be_restored() {
+        let json =
+            r#"{"id":"A","date":"2026-11-12T17:08:00Z","text":"helo there","duration":1.5,"words":2,"dictFixes":1}"#;
+        let original: Entry = serde_json::from_str(json).unwrap();
+        let mut entry = original.clone();
+        entry.replace(Applied { text: "Hello".into(), dict_fixes: 0, tidy_fixes: 0 });
+        assert_eq!((entry.text.as_str(), entry.words, entry.dict_fixes), ("Hello", 1, 0));
+        entry.restore();
+        assert_eq!(entry, original);
+    }
+
     #[test]
     fn clean_strips_artefacts_and_whitespace() {
         assert_eq!(clean(" [BLANK_AUDIO] Hello   (music) world ♪\n"), "Hello world");
         assert_eq!(clean("[BLANK_AUDIO]"), "");
+    }
+
+    #[test]
+    fn made_up_phrases_are_recognised() {
+        // Text and confidence as measured on real recordings in which nobody spoke.
+        for (said, confidence) in [("Thank you.", 0.78), ("Bye.", 0.59), ("you", 0.99), (".", 0.97), ("", 0.0)] {
+            assert!(is_made_up(said, confidence), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn spoken_phrases_are_not_made_up() {
+        for (said, confidence) in [
+            ("Thank you.", 0.97),
+            ("Bye.", 0.94),
+            ("Okay.", 0.6),
+            ("Thank you, Sara.", 0.6),
+            ("شکریہ", 0.6),
+            ("12", 0.6),
+        ] {
+            assert!(!is_made_up(said, confidence), "{said:?}");
+        }
     }
 
     #[test]
@@ -678,7 +959,7 @@ mod tests {
     fn a_faithful_rewrite_is_used_and_counted() {
         let rewrite =
             "We should move the launch. The QA team still needs two days. I want the docs ready. Let's meet Wednesday.";
-        let applied = apply_with(&[], &[], true, Style::Standard, LONG, |_| Some(rewrite.to_owned()));
+        let applied = apply_with(&[], &[], TIDY, LONG, |_| Some(rewrite.to_owned()));
         assert_eq!(applied.text, rewrite);
         // Rules removed "we"; the rewrite dropped "So", "they", "need", "Tuesday", "no".
         assert_eq!(applied.tidy_fixes, 6);
@@ -695,15 +976,13 @@ mod tests {
             "",
             "So we should move the launch. The QA team they still need two days. I want the docs ready. Let's meet Tuesday, no, Wednesday. Also, I think we should consider hiring three more engineers and doubling the budget.",
         ] {
-            assert_eq!(apply_with(&[], &[], true, Style::Standard, LONG, |_| Some(bad.to_owned())).text, tidied, "{bad}");
+            assert_eq!(apply_with(&[], &[], TIDY, LONG, |_| Some(bad.to_owned())).text, tidied, "{bad}");
         }
     }
 
     #[test]
     fn short_dictations_never_reach_the_model() {
-        let applied = apply_with(&[], &[], true, Style::Standard, "I I think so.", |_| {
-            panic!("polish called for a short dictation")
-        });
+        let applied = apply_with(&[], &[], TIDY, "I I think so.", |_| panic!("polish called for a short dictation"));
         assert_eq!(applied.text, "I I think so.");
     }
 
@@ -733,7 +1012,7 @@ mod tests {
     #[test]
     fn snippet_text_is_never_restyled() {
         let snippets = [snippet("my address", "1 Main St.")];
-        let run = |said: &str| apply_with(&[], &snippets, false, Style::VeryCasual, said, |_| None).text;
+        let run = |said: &str| apply_with(&[], &snippets, LOWER, said, |_| None).text;
         assert_eq!(run("Send it to My Address."), "send it to 1 Main St.");
         assert_eq!(run("My address."), "1 Main St.");
     }

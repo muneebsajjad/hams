@@ -23,6 +23,16 @@ pub enum HotkeyEvent {
     Cancel,
 }
 
+/// The two things a key can be set to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Dictate = 0,
+    /// Rewrite the selected text as asked.
+    Edit = 1,
+}
+
+const BOTH_KEYS: [Key; 2] = [Key::Dictate, Key::Edit];
+
 pub struct HotkeyOption {
     pub id: &'static str,
     pub label: &'static str,
@@ -43,11 +53,13 @@ pub enum Sound {
 
 // MARK: - Push-to-talk key
 
-type Handler = Box<dyn Fn(HotkeyEvent) + Send + Sync>;
+type Handler = Box<dyn Fn(Key, HotkeyEvent) + Send + Sync>;
 
 static HANDLER: OnceLock<Handler> = OnceLock::new();
-static KEY_INDEX: AtomicUsize = AtomicUsize::new(0);
-static KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// Position in `os::HOTKEYS` of each `Key`, or `OFF`.
+static KEY_INDEX: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(OFF)];
+static KEY_DOWN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+const OFF: usize = usize::MAX;
 
 /// The modifier keys that can be used for push-to-talk on this OS. The first is the default.
 pub fn hotkey_options() -> &'static [HotkeyOption] {
@@ -56,45 +68,66 @@ pub fn hotkey_options() -> &'static [HotkeyOption] {
 
 pub fn set_hotkey(id: &str) {
     let index = os::HOTKEYS.iter().position(|k| k.id == id).unwrap_or(0);
-    KEY_INDEX.store(index, Ordering::SeqCst);
-    KEY_DOWN.store(false, Ordering::SeqCst);
+    store_key(Key::Dictate, index);
+}
+
+/// Sets the key that rewrites selected text; an unknown id, such as "", switches it off.
+pub fn set_edit_hotkey(id: &str) {
+    store_key(Key::Edit, os::HOTKEYS.iter().position(|k| k.id == id).unwrap_or(OFF));
+}
+
+fn store_key(key: Key, index: usize) {
+    KEY_INDEX[key as usize].store(index, Ordering::SeqCst);
+    KEY_DOWN[key as usize].store(false, Ordering::SeqCst);
 }
 
 /// Starts watching the push-to-talk key system-wide. Safe to call before the OS has
 /// granted access: the watcher keeps retrying and arms itself once access appears.
-pub fn start_hotkeys(handler: impl Fn(HotkeyEvent) + Send + Sync + 'static) {
+pub fn start_hotkeys(handler: impl Fn(Key, HotkeyEvent) + Send + Sync + 'static) {
     if HANDLER.set(Box::new(handler)).is_ok() {
         os::start_hotkeys();
     }
 }
 
-pub(crate) fn key_index() -> usize {
-    KEY_INDEX.load(Ordering::SeqCst)
+/// What the key at `index` in `os::HOTKEYS` is set to do, if anything.
+#[allow(dead_code)]
+pub(crate) fn key_at(index: usize) -> Option<Key> {
+    BOTH_KEYS.into_iter().find(|key| KEY_INDEX[*key as usize].load(Ordering::SeqCst) == index)
 }
 
-fn send(event: HotkeyEvent) {
+fn send(key: Key, event: HotkeyEvent) {
     if let Some(handler) = HANDLER.get() {
-        handler(event);
+        handler(key, event);
     }
 }
 
 /// The chosen modifier changed state: press starts, release stops.
-pub(crate) fn modifier_changed(pressed: bool) {
-    let down = KEY_DOWN.load(Ordering::SeqCst);
+#[allow(dead_code)]
+pub(crate) fn modifier_changed(key: Key, pressed: bool) {
+    let state = &KEY_DOWN[key as usize];
+    let down = state.load(Ordering::SeqCst);
     if !down && pressed {
-        KEY_DOWN.store(true, Ordering::SeqCst);
-        send(HotkeyEvent::Press);
+        state.store(true, Ordering::SeqCst);
+        send(key, HotkeyEvent::Press);
     } else if down && !pressed {
-        KEY_DOWN.store(false, Ordering::SeqCst);
-        send(HotkeyEvent::Release);
+        state.store(false, Ordering::SeqCst);
+        send(key, HotkeyEvent::Release);
     }
 }
 
 /// Any other key went down. While the modifier is held that cancels, so ordinary
 /// shortcuts using the same modifier keep working. Escape always cancels.
+#[allow(dead_code)]
 pub(crate) fn other_key_down(is_escape: bool) {
-    if KEY_DOWN.swap(false, Ordering::SeqCst) || is_escape {
-        send(HotkeyEvent::Cancel);
+    let mut sent = false;
+    for key in BOTH_KEYS {
+        if KEY_DOWN[key as usize].swap(false, Ordering::SeqCst) {
+            send(key, HotkeyEvent::Cancel);
+            sent = true;
+        }
+    }
+    if is_escape && !sent {
+        send(Key::Dictate, HotkeyEvent::Cancel);
     }
 }
 
@@ -178,6 +211,38 @@ pub fn paste(text: &str) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// The text selected in the focused app, read by sending it the copy shortcut. The
+/// clipboard is put back afterwards.
+pub fn copy_selection() -> Result<String, String> {
+    let _guard = PASTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = with_clipboard(|c| c.get_text()).ok();
+    // With nothing selected most apps leave the clipboard alone, which shows as the marker
+    // still being there.
+    let marker = format!("hams-{:?}", std::time::Instant::now());
+    copy(&marker)?;
+    std::thread::sleep(Duration::from_millis(40));
+    let sent = os::send_copy();
+    let mut selected = None;
+    if sent.is_ok() {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(25));
+            match with_clipboard(|c| c.get_text()) {
+                Ok(now) if now != marker => {
+                    selected = Some(now);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = match previous {
+        Some(previous) => copy(&previous),
+        None => with_clipboard(|c| c.clear()),
+    };
+    sent?;
+    selected.filter(|s| !s.trim().is_empty()).ok_or_else(|| "Select some text first".to_owned())
 }
 
 // MARK: - Small conveniences
