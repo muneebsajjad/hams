@@ -274,7 +274,7 @@ fn polish_cli(file: &str, args: &[String]) -> i32 {
         let load_time = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let mut verdict = "not long enough to polish";
-        let applied = core::text::apply_with(&[], &[], true, &input, |tidied| {
+        let applied = core::text::apply_with(&[], &[], true, core::Style::Standard, &input, |tidied| {
             let rewrite = polisher.polish(tidied, &[]);
             verdict = match &rewrite {
                 Err(_) => "model failed, rules only",

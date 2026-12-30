@@ -47,6 +47,26 @@ pub struct Snippet {
     pub expansion: String,
 }
 
+/// How a transcript is written out. The words never change, only punctuation and capitals.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Style {
+    /// As transcribed.
+    #[default]
+    Standard,
+    /// No full stop at the very end.
+    Casual,
+    /// As `Casual`, and all lower case.
+    VeryCasual,
+}
+
+/// The style to use in one app, by the name the OS shows for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AppStyle {
+    pub app: String,
+    pub style: Style,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -61,6 +81,15 @@ pub struct Settings {
     /// Also rewrite longer dictations with the local cleanup model.
     pub polish: bool,
     pub polish_model: String,
+    /// Used in every app without its own entry in `app_styles`.
+    pub style: Style,
+    pub app_styles: Vec<AppStyle>,
+}
+
+impl Settings {
+    pub fn style_for(&self, app: Option<&str>) -> Style {
+        app.and_then(|app| self.app_styles.iter().find(|s| s.app == app)).map_or(self.style, |s| s.style)
+    }
 }
 
 impl Default for Settings {
@@ -75,6 +104,8 @@ impl Default for Settings {
             tidy: true,
             polish: false,
             polish_model: POLISH_MODELS[0].name.to_owned(),
+            style: Style::Standard,
+            app_styles: Vec::new(),
         }
     }
 }
@@ -241,10 +272,11 @@ pub mod text {
 
     /// Applies "heard as → correct" replacements, tidies long dictations when `tidy`
     /// is on, then expands snippets. A transcript that is nothing but a snippet
-    /// trigger is replaced outright. Snippet text is inserted last so it is never tidied.
+    /// trigger is replaced outright. Snippet text is inserted last so it is never
+    /// tidied or restyled.
     #[cfg(test)]
     pub fn apply(dict: &[DictWord], snippets: &[Snippet], tidy: bool, input: &str) -> Applied {
-        apply_with(dict, snippets, tidy, input, |_| None)
+        apply_with(dict, snippets, tidy, Style::Standard, input, |_| None)
     }
 
     /// As `apply`, with a `polish` step for long dictations: it is handed the tidied
@@ -254,6 +286,7 @@ pub mod text {
         dict: &[DictWord],
         snippets: &[Snippet],
         tidy: bool,
+        style: Style,
         input: &str,
         polish: impl FnOnce(&str) -> Option<String>,
     ) -> Applied {
@@ -280,10 +313,32 @@ pub mod text {
                 text = polished;
             }
         }
+        text = restyle(&text, style);
         for s in snippets.iter().filter(|s| !s.trigger.is_empty()) {
             text = replace_phrase(&s.trigger, &s.expansion, &text).0;
         }
         Applied { text, dict_fixes, tidy_fixes }
+    }
+
+    pub fn restyle(text: &str, style: Style) -> String {
+        match style {
+            Style::Standard => text.to_owned(),
+            Style::Casual => drop_final_stop(text).to_owned(),
+            Style::VeryCasual => drop_final_stop(text).to_lowercase(),
+        }
+    }
+
+    /// Drops one closing full stop. Question and exclamation marks carry meaning and stay,
+    /// as do "..." and the last dot of an abbreviation such as "p.m.".
+    fn drop_final_stop(text: &str) -> &str {
+        let Some(rest) = text.strip_suffix(['.', '۔']) else { return text };
+        let last_word = rest.split_whitespace().next_back().unwrap_or_default();
+        let letters_and_dots =
+            last_word.split('.').all(|part| part.chars().count() == 1 && part.chars().all(char::is_alphabetic));
+        if rest.ends_with('.') || (last_word.contains('.') && letters_and_dots) {
+            return text;
+        }
+        rest
     }
 
     fn bare_words(text: &str) -> Vec<String> {
@@ -620,7 +675,7 @@ mod tests {
     fn a_faithful_rewrite_is_used_and_counted() {
         let rewrite =
             "We should move the launch. The QA team still needs two days. I want the docs ready. Let's meet Wednesday.";
-        let applied = apply_with(&[], &[], true, LONG, |_| Some(rewrite.to_owned()));
+        let applied = apply_with(&[], &[], true, Style::Standard, LONG, |_| Some(rewrite.to_owned()));
         assert_eq!(applied.text, rewrite);
         // Rules removed "we"; the rewrite dropped "So", "they", "need", "Tuesday", "no".
         assert_eq!(applied.tidy_fixes, 6);
@@ -637,13 +692,15 @@ mod tests {
             "",
             "So we should move the launch. The QA team they still need two days. I want the docs ready. Let's meet Tuesday, no, Wednesday. Also, I think we should consider hiring three more engineers and doubling the budget.",
         ] {
-            assert_eq!(apply_with(&[], &[], true, LONG, |_| Some(bad.to_owned())).text, tidied, "{bad}");
+            assert_eq!(apply_with(&[], &[], true, Style::Standard, LONG, |_| Some(bad.to_owned())).text, tidied, "{bad}");
         }
     }
 
     #[test]
     fn short_dictations_never_reach_the_model() {
-        let applied = apply_with(&[], &[], true, "I I think so.", |_| panic!("polish called for a short dictation"));
+        let applied = apply_with(&[], &[], true, Style::Standard, "I I think so.", |_| {
+            panic!("polish called for a short dictation")
+        });
         assert_eq!(applied.text, "I I think so.");
     }
 
@@ -652,6 +709,54 @@ mod tests {
         assert_eq!(words_changed("a b c d", "a b c d"), 0);
         assert_eq!(words_changed("a b b c d", "a b c d"), 1);
         assert_eq!(words_changed("meet Tuesday no Wednesday", "Meet Wednesday."), 2);
+    }
+
+    #[test]
+    fn styles_change_only_the_final_stop_and_capitals() {
+        let said = "Hey Sara, the build is ready. Can you test it on version 1.5.";
+        assert_eq!(restyle(said, Style::Standard), said);
+        assert_eq!(restyle(said, Style::Casual), "Hey Sara, the build is ready. Can you test it on version 1.5");
+        assert_eq!(restyle(said, Style::VeryCasual), "hey sara, the build is ready. can you test it on version 1.5");
+    }
+
+    #[test]
+    fn casual_keeps_marks_that_mean_something() {
+        for kept in ["Is it ready?", "Ship it!", "Well...", "See you at 5 p.m.", "No stop"] {
+            assert_eq!(restyle(kept, Style::Casual), kept);
+        }
+        assert_eq!(restyle("یہ تیار ہے۔", Style::Casual), "یہ تیار ہے");
+    }
+
+    #[test]
+    fn snippet_text_is_never_restyled() {
+        let snippets = [snippet("my address", "1 Main St.")];
+        let run = |said: &str| apply_with(&[], &snippets, false, Style::VeryCasual, said, |_| None).text;
+        assert_eq!(run("Send it to My Address."), "send it to 1 Main St.");
+        assert_eq!(run("My address."), "1 Main St.");
+    }
+
+    #[test]
+    fn an_app_without_its_own_style_uses_the_default() {
+        let settings = Settings {
+            style: Style::Casual,
+            app_styles: vec![AppStyle { app: "Mail".into(), style: Style::Standard }],
+            ..Settings::default()
+        };
+        assert_eq!(settings.style_for(Some("Mail")), Style::Standard);
+        assert_eq!(settings.style_for(Some("Slack")), Style::Casual);
+        assert_eq!(settings.style_for(None), Style::Casual);
+    }
+
+    #[test]
+    fn settings_saved_before_styles_existed_still_load() {
+        let settings: Settings = serde_json::from_str(r#"{"language":"ur","tidy":false}"#).unwrap();
+        assert_eq!((settings.language.as_str(), settings.tidy), ("ur", false));
+        assert_eq!((settings.style, settings.app_styles.len()), (Style::Standard, 0));
+        // The names the window sends.
+        let json = r#"{"style":"veryCasual","appStyles":[{"app":"Mail","style":"standard"}]}"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.style, Style::VeryCasual);
+        assert_eq!(settings.style_for(Some("Mail")), Style::Standard);
     }
 
     #[test]

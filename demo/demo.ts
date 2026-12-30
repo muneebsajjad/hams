@@ -107,6 +107,11 @@ const snapshot: Snapshot = {
       tidy: true,
       polish: true,
       polishModel: "qwen2.5-1.5b",
+      style: "standard",
+      appStyles: [
+        { app: "Messages", style: "veryCasual" },
+        { app: "Slack", style: "casual" },
+      ],
     },
     models: MODELS,
   },

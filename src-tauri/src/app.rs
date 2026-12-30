@@ -597,7 +597,11 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             let result = app.transcriber.transcribe(&samples, &language, &hint).map(|raw| {
-                text::apply_with(&dictionary, &snippets, tidy, &raw, |tidied| {
+                // Asked now, not when recording began: the text goes to whatever has focus at the
+                // end, and a dictation started from the hams window began with hams in front.
+                let focused = platform::frontmost_app();
+                let style = app.lock().settings.style_for(focused.as_deref());
+                text::apply_with(&dictionary, &snippets, tidy, style, &raw, |tidied| {
                     if !polish {
                         return None;
                     }

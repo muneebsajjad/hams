@@ -141,6 +141,10 @@ the transcript is still on the clipboard.
   "four gigs"). The rewrite is only used if it is still what you said — about the same
   length, the same words, nothing dropped or added; otherwise hams keeps the rule-tidied
   text. So a model that answers your question instead of cleaning it is ignored.
+- **Styles** (Settings) — how the text is written out: *Standard* as transcribed, *Casual*
+  without the final full stop, *Very casual* also in lower case. On macOS each app can have
+  its own, say Casual in Slack and Standard in Mail; on Linux one style applies everywhere.
+  Snippet text is always left as you wrote it.
 - **Insights** — words per minute, fixes made, words by app, streak and an 18-week
   activity map, all computed from the local history.
 - **Dictionary** — vocabulary hints plus "heard as → correct" replacements.
