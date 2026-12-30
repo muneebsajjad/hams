@@ -99,6 +99,7 @@ const snapshot: Snapshot = {
     downloads: {},
     settings: {
       hotkey: "rightOption",
+      pressToToggle: false,
       model: "large-v3-turbo-q5_0",
       language: "auto",
       autoPaste: true,
@@ -107,6 +108,11 @@ const snapshot: Snapshot = {
       tidy: true,
       polish: true,
       polishModel: "qwen2.5-1.5b",
+      style: "standard",
+      appStyles: [
+        { app: "Messages", style: "veryCasual" },
+        { app: "Slack", style: "casual" },
+      ],
     },
     models: MODELS,
   },

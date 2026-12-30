@@ -30,8 +30,17 @@ export interface Snippet {
   expansion: string;
 }
 
+export type Style = "standard" | "casual" | "veryCasual";
+
+export interface AppStyle {
+  app: string;
+  style: Style;
+}
+
 export interface Settings {
   hotkey: string;
+  /** Press the key once to start and again to stop, instead of holding it down. */
+  pressToToggle: boolean;
   model: string;
   language: string;
   autoPaste: boolean;
@@ -40,6 +49,9 @@ export interface Settings {
   tidy: boolean;
   polish: boolean;
   polishModel: string;
+  /** Used in every app without its own entry in `appStyles`. */
+  style: Style;
+  appStyles: AppStyle[];
 }
 
 export interface Model {

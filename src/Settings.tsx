@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { api, type Model } from "./api";
+import { api, type Model, type Style } from "./api";
 import { IconButton, Page } from "./App";
 import { CheckIcon, CrossIcon, TrashIcon } from "./icons";
 import { useStore } from "./store";
@@ -15,6 +15,12 @@ const LANGUAGES: [code: string, name: string][] = [
   ["de", "German"],
 ];
 
+const STYLES: [style: Style, name: string][] = [
+  ["standard", "Standard"],
+  ["casual", "Casual"],
+  ["veryCasual", "Very casual"],
+];
+
 export function SettingsPage() {
   const { status, entries, hotkeys, platform, inputPermission, inputHelp, updateSettings } = useStore();
   const [confirmClear, setConfirmClear] = useState(false);
@@ -25,13 +31,23 @@ export function SettingsPage() {
   return (
     <Page title="Settings" subtitle="Everything runs and stays on this computer.">
       <Group title="Dictation">
-        <Line label="Push-to-talk key">
+        <Line label="Dictation key">
           <select value={settings.hotkey} onChange={(e) => updateSettings({ hotkey: e.target.value })}>
             {hotkeys.map((k) => (
               <option key={k.id} value={k.id}>
                 {k.label}
               </option>
             ))}
+          </select>
+        </Line>
+        <Line label="To record" hint="Escape cancels a recording.">
+          <select
+            aria-label="To record"
+            value={settings.pressToToggle ? "toggle" : "hold"}
+            onChange={(e) => updateSettings({ pressToToggle: e.target.value === "toggle" })}
+          >
+            <option value="hold">Hold the key</option>
+            <option value="toggle">Press to start and stop</option>
           </select>
         </Line>
         <Line label="Language">
@@ -60,6 +76,8 @@ export function SettingsPage() {
           <Toggle on={settings.sounds} onChange={(sounds) => updateSettings({ sounds })} />
         </Line>
       </Group>
+
+      <StyleSettings />
 
       <Group title="Speech model">
         {status.models.map((m) => (
@@ -153,6 +171,74 @@ export function SettingsPage() {
         </Line>
       </Group>
     </Page>
+  );
+}
+
+function StyleSettings() {
+  const { status, entries, platform, updateSettings } = useStore();
+  const { style, appStyles } = status.settings;
+  // Only macOS tells hams which app has focus.
+  const perApp = platform === "macos";
+  const unused = [...new Set(entries.flatMap((e) => (e.app ? [e.app] : [])))]
+    .filter((app) => app !== "hams" && !appStyles.some((s) => s.app === app))
+    .sort((a, b) => a.localeCompare(b));
+
+  return (
+    <Group title="Styles">
+      <Line
+        label={perApp ? "Default style" : "Style"}
+        hint="Casual leaves off the final full stop. Very casual also writes everything in lower case."
+      >
+        <StyleSelect label="Default style" value={style} onChange={(style) => updateSettings({ style })} />
+      </Line>
+      {perApp &&
+        appStyles.map((s) => (
+          <Line key={s.app} label={s.app}>
+            <StyleSelect
+              label={`Style for ${s.app}`}
+              value={s.style}
+              onChange={(style) =>
+                updateSettings({ appStyles: appStyles.map((x) => (x.app === s.app ? { ...x, style } : x)) })
+              }
+            />
+            <IconButton
+              label={`Use the default style in ${s.app}`}
+              onClick={() => updateSettings({ appStyles: appStyles.filter((x) => x.app !== s.app) })}
+            >
+              <TrashIcon size={15} />
+            </IconButton>
+          </Line>
+        ))}
+      {perApp && (
+        <Line label="Set a style for one app" hint="Lists the apps in your history. Dictate into an app once to see it here.">
+          <select
+            aria-label="Add an app"
+            value=""
+            disabled={unused.length === 0}
+            onChange={(e) => updateSettings({ appStyles: [...appStyles, { app: e.target.value, style: "casual" }] })}
+          >
+            <option value="">Add an app…</option>
+            {unused.map((app) => (
+              <option key={app} value={app}>
+                {app}
+              </option>
+            ))}
+          </select>
+        </Line>
+      )}
+    </Group>
+  );
+}
+
+function StyleSelect(props: { label: string; value: Style; onChange: (style: Style) => void }) {
+  return (
+    <select aria-label={props.label} value={props.value} onChange={(e) => props.onChange(e.target.value as Style)}>
+      {STYLES.map(([style, name]) => (
+        <option key={style} value={style}>
+          {name}
+        </option>
+      ))}
+    </select>
   );
 }
 
