@@ -61,6 +61,16 @@ fn delete_entry(app: AppState, id: String) {
 }
 
 #[tauri::command]
+fn retry_entry(app: AppState, id: String, model: String, language: String) {
+    app.retry_entry(&id, &model, language);
+}
+
+#[tauri::command]
+fn restore_entry(app: AppState, id: String) {
+    app.restore_entry(&id);
+}
+
+#[tauri::command]
 fn clear_history(app: AppState) {
     app.clear_history();
 }
@@ -164,6 +174,8 @@ fn run_app() {
             set_snippets,
             set_scratchpad,
             delete_entry,
+            retry_entry,
+            restore_entry,
             clear_history,
             copy_text,
             read_audio,
@@ -274,18 +286,24 @@ fn polish_cli(file: &str, args: &[String]) -> i32 {
         let load_time = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let mut verdict = "not long enough to polish";
-        let applied = core::text::apply_with(&[], &[], true, core::Style::Standard, &input, |tidied| {
-            let rewrite = polisher.polish(tidied, &[]);
-            verdict = match &rewrite {
-                Err(_) => "model failed, rules only",
-                Ok(r) if core::text::faithful(tidied, r).is_some() => "rewrite kept",
-                Ok(_) => "rewrite rejected as unfaithful, rules only",
-            };
-            if let Ok(r) = &rewrite {
-                eprintln!("model said: {r}");
-            }
-            rewrite.ok()
-        });
+        let applied = core::text::apply_with(
+            &[],
+            &[],
+            core::text::Finish { tidy: true, ..Default::default() },
+            &input,
+            |tidied| {
+                let rewrite = polisher.polish(tidied, &[]);
+                verdict = match &rewrite {
+                    Err(_) => "model failed, rules only",
+                    Ok(r) if core::text::faithful(tidied, r).is_some() => "rewrite kept",
+                    Ok(_) => "rewrite rejected as unfaithful, rules only",
+                };
+                if let Ok(r) = &rewrite {
+                    eprintln!("model said: {r}");
+                }
+                rewrite.ok()
+            },
+        );
         println!("{}", applied.text);
         eprintln!(
             "model={} load={:.2}s polish={:.2}s fixes={} verdict: {}",

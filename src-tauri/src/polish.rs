@@ -14,6 +14,8 @@ use serde::Deserialize;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Past this the dictation is delivered without polish rather than keep the user waiting.
 const POLISH_TIMEOUT: Duration = Duration::from_secs(20);
+/// An edit was asked for and is being waited for, so it gets longer.
+const EDIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 struct Reply {
@@ -104,13 +106,22 @@ impl Polisher {
     /// Returns the cleaned-up text. Any failure stops the helper so a stuck model
     /// cannot hold up the next dictation; the caller falls back to the unpolished text.
     pub fn polish(&self, text: &str, glossary: &[String]) -> Result<String, String> {
+        self.ask(serde_json::json!({ "text": text, "glossary": glossary }), POLISH_TIMEOUT)
+    }
+
+    /// Returns `text` changed the way `instruction` asks.
+    pub fn edit(&self, text: &str, instruction: &str, glossary: &[String]) -> Result<String, String> {
+        let request = serde_json::json!({ "text": text, "instruction": instruction, "glossary": glossary });
+        self.ask(request, EDIT_TIMEOUT)
+    }
+
+    fn ask(&self, request: serde_json::Value, timeout: Duration) -> Result<String, String> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let active = running.as_mut().ok_or("the cleanup model is not loaded")?;
-        let request = serde_json::json!({ "text": text, "glossary": glossary }).to_string();
         let result = writeln!(active.stdin, "{request}")
             .and_then(|()| active.stdin.flush())
             .map_err(|e| format!("lost the cleanup model ({e})"))
-            .and_then(|()| read_reply(&active.replies, POLISH_TIMEOUT))
+            .and_then(|()| read_reply(&active.replies, timeout))
             .and_then(|reply| match (reply.text, reply.error) {
                 (Some(text), _) => Ok(text),
                 (None, Some(error)) => Err(error),

@@ -67,6 +67,13 @@ export const CopyIcon = icon(
     <path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" />
   </>,
 );
+export const RetryIcon = icon(
+  <>
+    <path d="M20 11a8 8 0 1 0-2.3 6.3" />
+    <path d="M20 4.5V11h-6.5" />
+  </>,
+);
+
 export const TrashIcon = icon(
   <path d="M4 6.5h16M9.5 6.5V4h5v2.5M6.5 6.5l.8 13a1.5 1.5 0 0 0 1.5 1.5h6.4a1.5 1.5 0 0 0 1.5-1.5l.8-13M10 11v6M14 11v6" />,
 );

@@ -4,7 +4,7 @@ import { IconButton, Page } from "./App";
 import { CheckIcon, CrossIcon, TrashIcon } from "./icons";
 import { useStore } from "./store";
 
-const LANGUAGES: [code: string, name: string][] = [
+export const LANGUAGES: [code: string, name: string][] = [
   ["en", "English"],
   ["auto", "Auto-detect"],
   ["ur", "Urdu"],
@@ -69,6 +69,15 @@ export function SettingsPage() {
         <Line label="Tidy long dictations" hint="From four sentences up, drops filler sounds and repeated words.">
           <Toggle on={settings.tidy} onChange={(tidy) => updateSettings({ tidy })} />
         </Line>
+        <Line
+          label="Spoken formatting"
+          hint="Say “new line”, “new paragraph” or “bullet point” to lay out the text. English only."
+        >
+          <Toggle
+            on={settings.spokenFormatting}
+            onChange={(spokenFormatting) => updateSettings({ spokenFormatting })}
+          />
+        </Line>
         <Line label="Keep audio recordings">
           <Toggle on={settings.keepAudio} onChange={(keepAudio) => updateSettings({ keepAudio })} />
         </Line>
@@ -114,6 +123,33 @@ export function SettingsPage() {
         ))}
       </Group>
       {status.polishStatus === "failed" && <p className="error small">{status.polishError}</p>}
+
+      {mac && (
+        <Group title="Rewrite selected text">
+          <Line
+            label="Rewrite key"
+            hint="Select text, then use this key instead of the dictation key and say how to change it: “make this shorter”, “turn it into a list”. In a terminal the result is copied, not replaced. Uses the cleanup model."
+          >
+            <select
+              aria-label="Rewrite key"
+              value={settings.editHotkey}
+              onChange={(e) => updateSettings({ editHotkey: e.target.value })}
+            >
+              <option value="">Off</option>
+              {hotkeys
+                .filter((k) => k.id !== settings.hotkey)
+                .map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {k.label}
+                  </option>
+                ))}
+            </select>
+          </Line>
+        </Group>
+      )}
+      {mac && settings.editHotkey && status.polishStatus === "missing" && (
+        <p className="error small">Download the cleanup model above to use this.</p>
+      )}
 
       <Group title="Permissions">
         <Line label="Microphone">

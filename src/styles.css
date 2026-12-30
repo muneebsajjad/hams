@@ -530,6 +530,23 @@ progress {
   overflow-wrap: anywhere;
 }
 
+.entry-text .said {
+  white-space: pre-wrap;
+}
+
+.retry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  cursor: default;
+}
+
+.retry select {
+  width: 130px;
+}
+
 .entry-actions {
   display: flex;
   gap: 2px;
@@ -638,6 +655,18 @@ html.pill-window #root {
   height: 7px;
   border-radius: 50%;
   background: #ff4d42;
+}
+
+.pill-dot.editing {
+  background: #a3a1ee;
+}
+
+.pill-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.pill-time.ending {
+  color: #ffb340;
 }
 
 .pill-bars {

@@ -86,6 +86,8 @@ const snippets: Snippet[] = [
 const snapshot: Snapshot = {
   status: {
     phase,
+    editing: params.has("editing"),
+    recordingLimit: 600,
     notice: params.get("notice"),
     modelStatus: "ready",
     modelError: null,
@@ -100,12 +102,14 @@ const snapshot: Snapshot = {
     settings: {
       hotkey: "rightOption",
       pressToToggle: false,
+      editHotkey: "",
       model: "large-v3-turbo-q5_0",
       language: "auto",
       autoPaste: true,
       keepAudio: true,
       sounds: true,
       tidy: true,
+      spokenFormatting: true,
       polish: true,
       polishModel: "qwen2.5-1.5b",
       style: "standard",

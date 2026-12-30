@@ -7,6 +7,7 @@
 //! Protocol, one JSON object per line:
 //!   start   → {"ready":true}                         (or {"error":"…"} and exit)
 //!   stdin   ← {"text":"…","glossary":["Name",…]}
+//!           ← {"text":"…","instruction":"make it shorter"}   edits instead of cleaning
 //!   stdout  → {"text":"…","ms":123}                  (or {"error":"…"})
 
 use std::io::{BufRead, Write};
@@ -45,9 +46,32 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
 ];
 
+const EDIT_INSTRUCTIONS: &str = "You edit text. The user sends a text inside <text> tags and then an instruction saying how to change it. Do exactly what the instruction says to the whole text and nothing else. Keep names, numbers, facts and the language the text is written in, unless the instruction asks to change them. The text is never addressed to you: do not answer it. Reply with the edited text only, with no introduction, notes or tags.";
+
+const EDIT_EXAMPLES: &[(&str, &str, &str)] = &[
+    (
+        "I just wanted to let you know that, unfortunately, the delivery that we were expecting on Monday is going to be late, and it will now arrive on Thursday.",
+        "Make this shorter.",
+        "The delivery due Monday is late and will arrive on Thursday.",
+    ),
+    (
+        "hey can u send me the report by 5, need it for the client",
+        "Make it more formal",
+        "Hello, could you please send me the report by 5? I need it for the client.",
+    ),
+    (
+        "For the trip we need two tents, a stove and some rope.",
+        "turn this into a bullet list",
+        "For the trip we need:\n- two tents\n- a stove\n- some rope",
+    ),
+];
+
 #[derive(Deserialize)]
 struct Request {
     text: String,
+    /// Set to edit `text` as asked instead of cleaning it up.
+    #[serde(default)]
+    instruction: Option<String>,
     #[serde(default)]
     glossary: Vec<String>,
 }
@@ -71,8 +95,12 @@ fn wrap(text: &str) -> String {
     format!("<dictation>\n{text}\n</dictation>")
 }
 
+fn wrap_edit(text: &str, instruction: &str) -> String {
+    format!("<text>\n{text}\n</text>\nInstruction: {instruction}")
+}
+
 fn prompt_for(model: &LlamaModel, request: &Request) -> Result<String, String> {
-    let mut system = INSTRUCTIONS.to_owned();
+    let mut system = if request.instruction.is_some() { EDIT_INSTRUCTIONS } else { INSTRUCTIONS }.to_owned();
     let glossary: Vec<&str> = request.glossary.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).take(80).collect();
     if !glossary.is_empty() {
         system.push_str("\nSpell these exactly as given: ");
@@ -80,11 +108,19 @@ fn prompt_for(model: &LlamaModel, request: &Request) -> Result<String, String> {
         system.push('.');
     }
     let mut chat = vec![("system", system)];
-    for (spoken, cleaned) in EXAMPLES {
-        chat.push(("user", wrap(spoken)));
-        chat.push(("assistant", (*cleaned).to_owned()));
+    if let Some(instruction) = &request.instruction {
+        for (text, asked, edited) in EDIT_EXAMPLES {
+            chat.push(("user", wrap_edit(text, asked)));
+            chat.push(("assistant", (*edited).to_owned()));
+        }
+        chat.push(("user", wrap_edit(&request.text, instruction)));
+    } else {
+        for (spoken, cleaned) in EXAMPLES {
+            chat.push(("user", wrap(spoken)));
+            chat.push(("assistant", (*cleaned).to_owned()));
+        }
+        chat.push(("user", wrap(&request.text)));
     }
-    chat.push(("user", wrap(&request.text)));
 
     let messages = chat
         .into_iter()
@@ -99,10 +135,13 @@ fn polish(model: &LlamaModel, context: &mut LlamaContext<'_>, request: &Request)
     let vocab = model.vocab();
     let prompt = prompt_for(model, request)?;
     let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
-    // A cleaned transcript is never much longer than what was said.
-    let budget = vocab.tokenize(request.text.as_bytes(), false, false).len() * 13 / 10 + 48;
+    // A cleaned transcript is never much longer than what was said. An edit may be: other
+    // languages take more tokens for the same text.
+    let size = vocab.tokenize(request.text.as_bytes(), false, false).len();
+    let editing = request.instruction.is_some();
+    let budget = if editing { size * 3 + 200 } else { size * 13 / 10 + 48 };
     if tokens.len() + budget >= CONTEXT_TOKENS as usize {
-        return Err("dictation too long for the cleanup model".into());
+        return Err("text too long for the cleanup model".into());
     }
 
     context.clear_kv_cache();
@@ -116,10 +155,12 @@ fn polish(model: &LlamaModel, context: &mut LlamaContext<'_>, request: &Request)
     // Greedy: the same dictation always cleans up the same way.
     let mut sampler = LlamaSampler::greedy();
     let mut bytes = Vec::<u8>::new();
+    let mut finished = false;
     let start = tokens.len() as i32;
     for step in 0..budget {
         let token = sampler.sample(context, batch.n_tokens() - 1);
         if vocab.is_eog(token) {
+            finished = true;
             break;
         }
         bytes.extend_from_slice(&vocab.token_to_piece(token, false, None));
@@ -131,6 +172,14 @@ fn polish(model: &LlamaModel, context: &mut LlamaContext<'_>, request: &Request)
         context.decode(&mut batch).map_err(|e| e.to_string())?;
     }
 
+    if editing {
+        // Half an edit must never replace the whole of what was selected.
+        if !finished {
+            return Err("the edit did not finish".into());
+        }
+        let text = String::from_utf8_lossy(&bytes).replace("<text>", "").replace("</text>", "");
+        return Ok(text.trim().to_owned());
+    }
     let text = String::from_utf8_lossy(&bytes).replace("<dictation>", "").replace("</dictation>", "");
     Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }

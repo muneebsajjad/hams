@@ -51,12 +51,12 @@ fn watch(path: PathBuf, mut device: Device) {
                 if event.event_type() != EventType::KEY {
                     continue;
                 }
-                let target = KEYS[crate::key_index().min(KEYS.len() - 1)];
                 let code = KeyCode(event.code());
-                match event.value() {
-                    1 if code == target => crate::modifier_changed(true),
-                    0 if code == target => crate::modifier_changed(false),
-                    1 => crate::other_key_down(code == KeyCode::KEY_ESC),
+                let key = KEYS.iter().position(|k| *k == code).and_then(crate::key_at);
+                match (event.value(), key) {
+                    (1, Some(key)) => crate::modifier_changed(key, true),
+                    (0, Some(key)) => crate::modifier_changed(key, false),
+                    (1, None) => crate::other_key_down(code == KeyCode::KEY_ESC),
                     _ => {}
                 }
             }
@@ -136,6 +136,11 @@ pub fn send_paste() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(8));
     }
     Ok(())
+}
+
+/// Not offered: Ctrl+C in a terminal would interrupt whatever is running there.
+pub fn send_copy() -> Result<(), String> {
+    Err("Rewriting selected text is not available on Linux yet".into())
 }
 
 // MARK: - Conveniences

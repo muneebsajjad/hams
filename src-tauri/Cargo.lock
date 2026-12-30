@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "hams"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "hams-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "core-foundation",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "hams-polish"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "llama-cpp-2",
  "serde",

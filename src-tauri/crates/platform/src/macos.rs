@@ -46,6 +46,7 @@ const EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const EVENT_TAP_DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 const FIELD_KEYCODE: u32 = 9;
 const KEYCODE_ESCAPE: i64 = 53;
+const KEYCODE_C: u16 = 8;
 const KEYCODE_V: u16 = 9;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 
@@ -105,9 +106,11 @@ extern "C" fn tap_callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, _u
             }
         }
         EVENT_FLAGS_CHANGED => {
-            let (code, flag) = KEYS[crate::key_index().min(KEYS.len() - 1)];
-            if unsafe { CGEventGetIntegerValueField(event, FIELD_KEYCODE) } == code {
-                crate::modifier_changed(unsafe { CGEventGetFlags(event) } & flag != 0);
+            let code = unsafe { CGEventGetIntegerValueField(event, FIELD_KEYCODE) };
+            if let Some(index) = KEYS.iter().position(|(c, _)| *c == code) {
+                if let Some(key) = crate::key_at(index) {
+                    crate::modifier_changed(key, unsafe { CGEventGetFlags(event) } & KEYS[index].1 != 0);
+                }
             }
         }
         EVENT_KEY_DOWN => {
@@ -189,13 +192,22 @@ pub fn open_mic_settings() {
 // MARK: - Typing
 
 pub fn send_paste() -> Result<(), String> {
+    send_command(KEYCODE_V)
+}
+
+pub fn send_copy() -> Result<(), String> {
+    send_command(KEYCODE_C)
+}
+
+/// Presses ⌘ and the given key in the focused app.
+fn send_command(keycode: u16) -> Result<(), String> {
     if !input_trusted() {
         return Err("Accessibility access is not granted".into());
     }
     unsafe {
         let source = CGEventSourceCreate(0); // combined session state
-        let down = CGEventCreateKeyboardEvent(source, KEYCODE_V, true);
-        let up = CGEventCreateKeyboardEvent(source, KEYCODE_V, false);
+        let down = CGEventCreateKeyboardEvent(source, keycode, true);
+        let up = CGEventCreateKeyboardEvent(source, keycode, false);
         if down.is_null() || up.is_null() {
             return Err("Could not create key events".into());
         }
