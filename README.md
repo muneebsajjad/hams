@@ -129,6 +129,8 @@ the transcript is still on the clipboard.
 
 - Hold **Right Option** (Right Alt on Linux; changeable in Settings), speak, release.
   Pressing any other key while holding cancels. Holds under 0.3 s are ignored.
+- Prefer not to hold it? Set **To record** to *Press to start and stop* in Settings: press
+  the key once, speak, press it again. Shortcuts that use the same key still work meanwhile.
 - The **Dictate** button and the tray item toggle hands-free recording. Escape cancels.
 - **Tidy long dictations** (Settings, on by default) — from four sentences up, filler
   sounds ("um", "uh") and immediate repeats ("the the", "we need to, we need to") are

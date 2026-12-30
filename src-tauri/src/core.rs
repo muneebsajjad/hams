@@ -71,6 +71,8 @@ pub struct AppStyle {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub hotkey: String,
+    /// Press the key once to start and again to stop, instead of holding it down.
+    pub press_to_toggle: bool,
     pub model: String,
     pub language: String,
     pub auto_paste: bool,
@@ -96,6 +98,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hotkey: hams_platform::hotkey_options()[0].id.to_owned(),
+            press_to_toggle: false,
             model: String::new(),
             language: "en".into(),
             auto_paste: true,

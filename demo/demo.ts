@@ -99,6 +99,7 @@ const snapshot: Snapshot = {
     downloads: {},
     settings: {
       hotkey: "rightOption",
+      pressToToggle: false,
       model: "large-v3-turbo-q5_0",
       language: "auto",
       autoPaste: true,

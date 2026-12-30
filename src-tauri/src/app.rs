@@ -34,6 +34,31 @@ enum ModelStatus {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyAction {
+    Begin,
+    End,
+    Toggle,
+    Cancel,
+}
+
+/// What a key event should do. `held` remembers whether the dictation key is down.
+///
+/// When pressing toggles, the key acts as it comes back up: by then it is known not to be
+/// part of a shortcut, which must neither start a recording nor throw away a running one.
+fn key_action(press_to_toggle: bool, held: &mut bool, event: HotkeyEvent) -> Option<KeyAction> {
+    let was_held = std::mem::replace(held, event == HotkeyEvent::Press);
+    match (press_to_toggle, event) {
+        (false, HotkeyEvent::Press) => Some(KeyAction::Begin),
+        (false, HotkeyEvent::Release) => Some(KeyAction::End),
+        (true, HotkeyEvent::Press) => None,
+        (true, HotkeyEvent::Release) => Some(KeyAction::Toggle),
+        // Another key while the dictation key is down is a shortcut; otherwise it was Escape.
+        (true, HotkeyEvent::Cancel) if was_held => None,
+        (_, HotkeyEvent::Cancel) => Some(KeyAction::Cancel),
+    }
+}
+
 struct Inner {
     entries: Vec<Entry>,
     dictionary: Vec<DictWord>,
@@ -50,6 +75,7 @@ struct Inner {
     mic: MicStatus,
     downloads: BTreeMap<String, f64>,
     target_app: Option<String>,
+    key_held: bool,
 }
 
 pub struct App {
@@ -159,6 +185,7 @@ impl App {
                 mic: platform::mic_status(),
                 downloads: BTreeMap::new(),
                 target_app: None,
+                key_held: false,
             }),
             handle,
         })
@@ -173,10 +200,19 @@ impl App {
     pub fn start(self: &Arc<Self>) {
         platform::set_hotkey(&self.lock().settings.hotkey);
         let app = self.clone();
-        platform::start_hotkeys(move |event| match event {
-            HotkeyEvent::Press => app.begin_recording(),
-            HotkeyEvent::Release => app.end_recording(),
-            HotkeyEvent::Cancel => app.cancel_recording(),
+        platform::start_hotkeys(move |event| {
+            let action = {
+                let mut inner = app.lock();
+                let press_to_toggle = inner.settings.press_to_toggle;
+                key_action(press_to_toggle, &mut inner.key_held, event)
+            };
+            match action {
+                Some(KeyAction::Begin) => app.begin_recording(),
+                Some(KeyAction::End) => app.end_recording(),
+                Some(KeyAction::Toggle) => app.toggle_recording(),
+                Some(KeyAction::Cancel) => app.cancel_recording(),
+                None => {}
+            }
         });
 
         // Permissions can be granted at any time; keep the window's view of them current.
@@ -791,5 +827,34 @@ impl App {
         } else {
             self.emit_status();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HotkeyEvent::{Cancel, Press, Release};
+    use super::*;
+
+    fn actions(press_to_toggle: bool, events: &[HotkeyEvent]) -> Vec<KeyAction> {
+        let mut held = false;
+        events.iter().filter_map(|e| key_action(press_to_toggle, &mut held, *e)).collect()
+    }
+
+    #[test]
+    fn holding_records_until_release() {
+        assert_eq!(actions(false, &[Press, Release]), [KeyAction::Begin, KeyAction::End]);
+        assert_eq!(actions(false, &[Press, Cancel]), [KeyAction::Begin, KeyAction::Cancel]);
+    }
+
+    #[test]
+    fn each_full_press_toggles() {
+        assert_eq!(actions(true, &[Press, Release, Press, Release]), [KeyAction::Toggle, KeyAction::Toggle]);
+    }
+
+    #[test]
+    fn shortcuts_do_not_disturb_a_toggled_recording_but_escape_cancels_it() {
+        assert_eq!(actions(true, &[Press, Release, Press, Cancel]), [KeyAction::Toggle]);
+        assert_eq!(actions(true, &[Press, Release, Press, Cancel, Cancel]), [KeyAction::Toggle, KeyAction::Cancel]);
+        assert_eq!(actions(true, &[Press, Release, Cancel]), [KeyAction::Toggle, KeyAction::Cancel]);
     }
 }

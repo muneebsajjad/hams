@@ -39,6 +39,8 @@ export interface AppStyle {
 
 export interface Settings {
   hotkey: string;
+  /** Press the key once to start and again to stop, instead of holding it down. */
+  pressToToggle: boolean;
   model: string;
   language: string;
   autoPaste: boolean;

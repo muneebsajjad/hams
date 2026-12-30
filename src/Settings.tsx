@@ -31,13 +31,23 @@ export function SettingsPage() {
   return (
     <Page title="Settings" subtitle="Everything runs and stays on this computer.">
       <Group title="Dictation">
-        <Line label="Push-to-talk key">
+        <Line label="Dictation key">
           <select value={settings.hotkey} onChange={(e) => updateSettings({ hotkey: e.target.value })}>
             {hotkeys.map((k) => (
               <option key={k.id} value={k.id}>
                 {k.label}
               </option>
             ))}
+          </select>
+        </Line>
+        <Line label="To record" hint="Escape cancels a recording.">
+          <select
+            aria-label="To record"
+            value={settings.pressToToggle ? "toggle" : "hold"}
+            onChange={(e) => updateSettings({ pressToToggle: e.target.value === "toggle" })}
+          >
+            <option value="hold">Hold the key</option>
+            <option value="toggle">Press to start and stop</option>
           </select>
         </Line>
         <Line label="Language">

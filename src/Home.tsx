@@ -67,7 +67,11 @@ export function Home({ go }: { go: (section: Section) => void }) {
         <header className="home-header">
           <div>
             <h1>{firstName ? `${part}, ${firstName}` : part}</h1>
-            <p className="muted">Hold {hotkey} anywhere and speak. Release to type.</p>
+            <p className="muted">
+              {status.settings.pressToToggle
+                ? `Press ${hotkey} anywhere and speak. Press it again to type.`
+                : `Hold ${hotkey} anywhere and speak. Release to type.`}
+            </p>
           </div>
           <button
             className={`button primary large${recording ? " danger" : ""}`}
